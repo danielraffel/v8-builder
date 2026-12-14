@@ -2,6 +2,10 @@
 reviewer_signers = ["pulp-review", "infra-review2"]
 reviewer_stamp_sessions = ["fleet-pass-reviewer-*"]
 fleet_review_required = true
+# The steward adopts Dependabot's own pull requests (it has no agent session to hand
+# off), but only at an exact head the standing reviewers approved with every required
+# check green. Never list a shared identity such as github-actions.
+adopt_bot_authors = ["dependabot"]
 
 [validation]
 pr_gates = false
