@@ -28,6 +28,7 @@ TESTS=(
   tools/test_lkgr_decision.py
   tools/test_http_retry.py
   tools/test_glibcxx_floor.py
+  tools/test_elf_solink_whole_archive.py
   tools/test_matched_release.py
   tools/test_milestone_pin.py
   tools/test_lean_packaging.py
