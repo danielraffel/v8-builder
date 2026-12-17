@@ -400,15 +400,48 @@ if ((is_mac || is_ios || is_linux || is_win || is_android) && v8_monolithic) {
       # archive makes lld include every member TWICE (it does not dedup) → the
       # duplicate-symbol failure seen in CI run 26961155381. So: just deps + the
       # version-script. (Mach-O differs: ld64 needs explicit -force_load and dedups.)
+      #
+      # M161 CAVEAT: Chromium build.git cb0623285d ("Stop wrapping solink inputs in
+      # --whole-archive") removed that wrap. Against such a toolchain the monolith is
+      # linked like any static lib (only referenced members), nothing references V8,
+      # and libv8.so comes out with ZERO exports. The ldflags placeholder below is filled
+      # in by seal_target_gn(): empty when solink still wraps, an explicit --whole-archive of
+      # the monolith (the ELF analog of -force_load) when it does not.
       inputs = [ "v8_embedder_exports.map" ]
       ldflags = [
         "-Wl,--version-script=" + rebase_path("v8_embedder_exports.map", root_build_dir),
         "-Wl,-soname,libv8.so",
-      ]
+@ELF_MONOLITH_LDFLAGS@      ]
     }
   }
 }
 '''
+
+
+_SOLINK_WRAPS_WHOLE_ARCHIVE_RE = re.compile(
+    r"(?:--whole-archive|\$\{?whole_archive_flag\}?)\s*\{\{inputs\}\}")
+
+
+def solink_wraps_whole_archive(gcc_toolchain_text):
+    """True if build/toolchain/gcc_toolchain.gni still wraps solink {{inputs}} in
+    --whole-archive (Chromium before build.git cb0623285d, V8 15.1 / M160 and older)."""
+    return bool(_SOLINK_WRAPS_WHOLE_ARCHIVE_RE.search(gcc_toolchain_text))
+
+
+_ELF_EXPLICIT_WHOLE_ARCHIVE_LDFLAGS = (
+    '        "-Wl,--whole-archive",\n'
+    '        rebase_path("$root_build_dir/obj/libv8_monolith.a", root_build_dir),\n'
+    '        "-Wl,--no-whole-archive",\n')
+
+
+def seal_target_gn(solink_wraps):
+    """SEAL_TARGET_GN with the ELF monolith-inclusion ldflags resolved.
+
+    Wrapping toolchain: add nothing (a second --whole-archive duplicates every member,
+    CI run 26961155381). Non-wrapping toolchain (M161+): force-include the monolith
+    ourselves, otherwise the sealed .so is empty."""
+    extra = "" if solink_wraps else _ELF_EXPLICIT_WHOLE_ARCHIVE_LDFLAGS
+    return SEAL_TARGET_GN.replace("@ELF_MONOLITH_LDFLAGS@", extra)
 
 
 # >>> v8-builder Windows __Cr libc++ static lib (task #17) -----------------------
@@ -749,7 +782,19 @@ class V8Build:
                 encoding="utf-8")
             run([sys.executable, str(SEAL_DIR / "elf.py"), "version-script",
                  "--out", str(V8_DIR / "v8_embedder_exports.map")], env=self.env)
-        gn_blocks = "\n" + SEAL_TARGET_GN + "\n"
+        gcc_gni = V8_DIR / "build" / "toolchain" / "gcc_toolchain.gni"
+        wraps = True
+        if self.args.platform in ("linux", "android"):
+            if gcc_gni.exists():
+                wraps = solink_wraps_whole_archive(gcc_gni.read_text(encoding="utf-8"))
+            else:
+                wraps = False
+                say(f"WARN: {gcc_gni} missing; assuming solink does not whole-archive",
+                    Colors.WARN)
+            say("ELF solink --whole-archive wrap: "
+                + ("present (toolchain wraps the monolith)" if wraps else
+                   "ABSENT (M161+ toolchain) -> forcing --whole-archive of the monolith"))
+        gn_blocks = "\n" + seal_target_gn(wraps) + "\n"
         build_gn.write_text(text + gn_blocks, encoding="utf-8")
         say("injected v8_sealed_shared gn target")
 
