@@ -59,7 +59,7 @@ def _skia_release_pins(tag):
 
 
 def milestone_lock(milestone, expected_skia=None, built_skia=None, built_dawn=None,
-                   skia_release_tag=None):
+                   skia_release_tag=None, stable=False):
     if skia_release_tag:
         wanted = f"chrome/m{milestone}"
         if skia_release_tag != wanted:
@@ -75,8 +75,20 @@ def milestone_lock(milestone, expected_skia=None, built_skia=None, built_dawn=No
             )
     info = _milestone_info(milestone)
     branch = str(info["chromium_branch"])
-    commit_meta = _json_url(f"{GITILES}/+/refs/branch-heads/{branch}?format=JSON")
-    revision = commit_meta["commit"]
+    if stable:
+        rows = _json_url(
+            "https://chromiumdash.appspot.com/fetch_releases?"
+            f"channel=Stable&platform=Windows&milestone={milestone}&num=10")
+        if not rows:
+            return None
+        row = rows[0]
+        revision = row["hashes"]["chromium"]
+        if (row["channel"] != "Stable" or row["platform"] != "Windows"
+                or row["milestone"] != milestone
+                or not re.fullmatch(r"[0-9a-f]{40}", revision)):
+            raise ValueError("ChromiumDash returned an invalid Stable release")
+    else:
+        revision = _json_url(f"{GITILES}/+/refs/branch-heads/{branch}?format=JSON")["commit"]
     deps_meta = _json_url(f"{GITILES}/+/{revision}/DEPS?format=JSON")
     encoded = read_url(f"{GITILES}/+/{revision}/DEPS?format=TEXT")
     pins = _extract_deps(base64.b64decode(encoded).decode("utf-8", "replace"))
@@ -99,6 +111,11 @@ def milestone_lock(milestone, expected_skia=None, built_skia=None, built_dawn=No
             "dawn": "https://dawn.googlesource.com/dawn.git",
         },
     }
+    if stable:
+        result["source"] = "chromium-stable-release-deps"
+        result["chrome_version"] = row["version"]
+        if row["hashes"]["v8"] != result["v8"]:
+            raise ValueError("Chrome Stable V8 hash disagrees with Chromium DEPS")
     if built_dawn:
         result["built_dawn"] = built_dawn
         result["dawn_matches_chromium"] = built_dawn == pins["dawn"]

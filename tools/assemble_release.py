@@ -33,6 +33,7 @@ Usage: assemble_release.py <release dir> [--expect all|<id>,<id>...] [--v8-versi
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import sys
@@ -149,6 +150,12 @@ def assemble(release: Path, complete: bool = False, v8_version: str = "",
         "provenance": provenance,
         "runtime_identity": runtime,
     }
+    if pair.get("source") == "chromium-stable-release-deps":
+        metadata["archive_digests"] = {}
+        for archive in zips:
+            with archive.open("rb") as stream:
+                metadata["archive_digests"][archive.name] = "sha256:" + hashlib.file_digest(
+                    stream, "sha256").hexdigest()
     (release / "release-metadata.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
     (release / "RELEASE_NOTES.md").write_text(
         release_notes(str(first["display_version"]), pair, [manifests[a.name] for a in zips],
@@ -187,7 +194,10 @@ def release_notes(version: str, pair: dict, manifests: list[dict],
             lines.append(f"**Matched Skia/Dawn release:** [{skia_release}]"
                          f"(https://github.com/danielraffel/skia-builder/releases/tag/{skia_release})  ")
             lines.append("Use either release independently, or both as the matched toolchain.\n")
-        lines.append(f"Chromium M{pair.get('milestone', '?')} branch tuple:")
+        if pair.get("chrome_version"):
+            lines.append(f"Chrome Stable {pair['chrome_version']} dependency revisions:")
+        else:
+            lines.append(f"Chromium M{pair.get('milestone', '?')} branch tuple:")
         for label, key in (("Chromium branch", "chromium_branch"), ("Chromium revision", "chromium_revision"),
                            ("DEPS blob", "chromium_deps_blob"), ("Skia", "skia"),
                            ("Skia actually built", "built_skia")):

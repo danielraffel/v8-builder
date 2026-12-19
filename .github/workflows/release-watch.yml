@@ -1,33 +1,8 @@
-# release-watch.yml — publish a new sealed-V8 sweep when Chromium's LKGR tuple changes.
-#
-# WHAT IT DOES: on a schedule (and on demand), it reads Chromium LKGR DEPS, extracts the
-# co-tested Skia/V8/Dawn tuple, compares that tuple to the latest published v8-builder
-# release manifest, and dispatches build-v8.yml only when one of those three SHAs changed.
-#
-# SCHEDULED RUNS PUBLISH BY DEFAULT: when a tuple change is detected from the weekly cron,
-# the dispatched build uses skip_release=false. Manual runs still default to "hold" unless
-# mode=publish is selected. Set V8_WATCH_AUTOPUBLISH=true to make manual/default runs publish
-# too, or use force_version to build an exact legacy V8 tag outside LKGR mode.
-#
-# AUTOMATION ROUTING: release-watch dispatches Build V8 with force_github_runners=true so
-# weekly publishing does not silently queue behind stale self-hosted runner variables.
-# Direct/manual build-v8.yml runs can still opt into configured self-hosted runners.
-#
-# CADENCE: weekly. Chromium LKGR can advance many times per day, including unrelated DEPS
-# rolls. This watcher intentionally ignores unrelated Chromium rolls and samples the latest
-# Skia/V8/Dawn tuple once a week.
-
+# Explicit exploratory LKGR sweep. Builds are held for review.
 name: V8 release watch
 on:
-  schedule:
-    - cron: '0 9 * * 1'        # Mondays 09:00 UTC
   workflow_dispatch:
     inputs:
-      mode:
-        description: 'Manual detected build: publish immediately or hold for review'
-        type: choice
-        default: hold
-        options: [hold, publish]
       force_version:
         description: 'Optional legacy/manual V8 tag/version build; skips LKGR tuple detection'
         type: string
@@ -119,9 +94,6 @@ jobs:
           LKGR_DAWN: ${{ steps.chk.outputs.dawn }}
           LKGR_CHROMIUM: ${{ steps.chk.outputs.chromium_revision }}
           LAST_TAG: ${{ steps.chk.outputs.last }}
-          SCHEDULED: ${{ github.event_name == 'schedule' && 'true' || 'false' }}
-          MANUAL_MODE: ${{ inputs.mode }}
-          AUTOPUBLISH: ${{ vars.V8_WATCH_AUTOPUBLISH }}
         run: |
           set -euo pipefail
           SKIA_RELEASE="${{ vars.V8_WATCH_SKIA_TAG }}"
@@ -131,13 +103,8 @@ jobs:
               --jq 'sort_by(.publishedAt)|last|.tagName')"
           fi
           [ -n "$SKIA_RELEASE" ] || { echo "::error::no published skia-builder release found"; exit 1; }
-          if [ "$SCHEDULED" = "true" ] || [ "$MANUAL_MODE" = "publish" ] || [ "$AUTOPUBLISH" = "true" ]; then
-            SKIP=false
-            ACTION="build + PUBLISH"
-          else
-            SKIP=true
-            ACTION="build + hold (review, then re-dispatch build-v8.yml with skip_release=false)"
-          fi
+          SKIP=true
+          ACTION="build + hold for review"
 
           if [ "$WATCH_MODE" = "tag" ]; then
             TARGET_ID="v8-$FORCE_VERSION"

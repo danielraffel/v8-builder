@@ -5,7 +5,7 @@
 # a real runner of that OS (GitHub-hosted or self-hosted Tart) — they are not provable
 # on a macOS host. Do not treat a lane as validated until this workflow runs it green.
 name: Build V8
-run-name: ${{ inputs.release_target_id || inputs.v8_revision || inputs.v8_version || 'synced-tip' }}
+run-name: ${{ format('{0}{1}', inputs.release_target_id || inputs.v8_revision || inputs.v8_version || 'synced-tip', inputs.skip_release && ' (test)' || '') }}
 on:
   workflow_dispatch:
     inputs:
@@ -44,6 +44,9 @@ on:
         required: false
         default: false
         type: boolean
+      release_reason:
+        description: Reason for explicitly publishing an exceptional build or successor
+        type: string
       release_tag:
         description: 'Attested re-cut only: v8-<id>-attested.<n>. Rebuilds the V8 revision, pair and Skia validation release recorded in v8-<id> and publishes them as a new release; it never touches v8-<id>. Empty publishes under v8-<id>.'
         required: false
@@ -51,26 +54,56 @@ on:
         type: string
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.v8_revision || inputs.v8_version || 'synced' }}-${{ inputs.platforms }}-${{ inputs.release_tag }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.release_target_id || inputs.v8_revision || inputs.v8_version || 'synced' }}-${{ inputs.platforms }}-${{ inputs.release_tag }}
   cancel-in-progress: false
 # Read-only by default. Only create-release writes to a release (and only
 # from main); only attest holds the OIDC grant, and it runs no V8 code.
 permissions:
   contents: read
+  actions: read
 
 jobs:
+  canonical-preflight:
+    if: ${{ github.ref == 'refs/heads/main' && !inputs.skip_release && inputs.platforms == 'all' && inputs.release_tag == '' && startsWith(inputs.release_target_id, 'v8-m') && inputs.lkgr_lock_b64 != '' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      actions: read
+    outputs:
+      proceed: ${{ steps.check.outputs.proceed }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_ID: ${{ inputs.release_target_id }}
+          V8_REVISION: ${{ inputs.v8_revision }}
+          LKGR_LOCK_B64: ${{ inputs.lkgr_lock_b64 }}
+          SKIA_RELEASE_TAG: ${{ inputs.skia_release_tag }}
+          RELEASE_REASON: ${{ inputs.release_reason }}
+        run: |
+          set -euo pipefail
+          proceed="$(PYTHONPATH=tools python3 -c 'import sys; from canonical_release import preflight; print(str(preflight(*sys.argv[1:])).lower())' \
+            "$GITHUB_REPOSITORY" "$TARGET_ID" "$LKGR_LOCK_B64" "$V8_REVISION" "$SKIA_RELEASE_TAG" "$GITHUB_RUN_ID" "$RELEASE_REASON")"
+          echo "proceed=$proceed" >> "$GITHUB_OUTPUT"
+
   # Decides what this run builds and where it may publish. A plain run passes
   # the dispatch inputs through. An attested re-cut (release_tag
   # v8-<id>-attested.<n>) takes the V8 revision, the pair lock and the Skia
   # validation release from v8-<id>'s release-metadata.json, so it rebuilds
   # exactly what that release names.
   resolve-release:
+    needs: canonical-preflight
+    if: ${{ !cancelled() && (needs.canonical-preflight.result == 'skipped' || needs.canonical-preflight.outputs.proceed == 'true') }}
     runs-on: ubuntu-24.04
     outputs:
       v8_version: ${{ steps.r.outputs.v8_version }}
       v8_revision: ${{ steps.r.outputs.v8_revision }}
       lkgr_lock_b64: ${{ steps.r.outputs.lkgr_lock_b64 }}
       skia_release_tag: ${{ steps.r.outputs.skia_release_tag }}
+      proceed: ${{ steps.r.outputs.proceed }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -80,7 +113,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           SKIP_RELEASE: ${{ inputs.skip_release }}
           PLATFORMS: ${{ inputs.platforms }}
+          CANONICAL_PROCEED: ${{ needs.canonical-preflight.outputs.proceed }}
           RELEASE_TAG: ${{ inputs.release_tag }}
+          TARGET_ID: ${{ inputs.release_target_id }}
+          RELEASE_REASON: ${{ inputs.release_reason }}
           V8_VERSION: ${{ inputs.v8_version }}
           V8_REVISION: ${{ inputs.v8_revision }}
           LKGR_LOCK_B64: ${{ inputs.lkgr_lock_b64 }}
@@ -94,6 +130,18 @@ jobs:
             echo "::error::publishing a release is allowed only from main (this run is $GITHUB_REF); dispatch from main, or set skip_release"
             exit 1
           fi
+          if [ "$SKIP_RELEASE" != "true" ]; then
+            if [[ "$TARGET_ID" =~ ^v8-m[0-9]+(-r[1-9][0-9]*)?$ && -z "$RELEASE_TAG" && "$PLATFORMS" == all ]]; then
+              if [ "$CANONICAL_PROCEED" != true ]; then
+                echo "::error::Canonical publication requires a verified draft reservation."
+                exit 1
+              fi
+            elif [[ ! "$RELEASE_REASON" =~ [^[:space:]] ]]; then
+              echo "::error::Use the matched milestone workflow or provide a release_reason for an exceptional publication."
+              exit 1
+            fi
+          fi
+          echo "proceed=true" >> "$GITHUB_OUTPUT"
           if [ -z "$RELEASE_TAG" ]; then
             {
               echo "v8_version=$V8_VERSION"
@@ -137,6 +185,8 @@ jobs:
   #     GITHUB_TOKEN can't list runners). Without that PAT the configured runners are trusted;
   #     use the `force_github_runners` dispatch input to fall back to GitHub manually.
   resolve-runners:
+    needs: resolve-release
+    if: needs.resolve-release.outputs.proceed == 'true'
     runs-on: ubuntu-24.04
     outputs:
       macos: ${{ steps.r.outputs.macos }}
@@ -348,10 +398,12 @@ jobs:
         shell: bash
         run: |
           mkdir -p skia && cd skia
-          gh release download "${{ needs.resolve-release.outputs.skia_release_tag }}" --repo danielraffel/skia-builder \
+          gh release download "$SKIA_RELEASE_TAG" --repo danielraffel/skia-builder \
             --pattern "*${{ matrix.platform }}*${{ matrix.arch }}*release*.zip"
           for z in *.zip; do unzip -o "$z"; done
-        env: { GITHUB_TOKEN: '${{ secrets.GITHUB_TOKEN }}' }
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SKIA_RELEASE_TAG: ${{ needs.resolve-release.outputs.skia_release_tag }}
       - name: Validate coexistence (forced-collision link + identity, NO skip-pass)
         # Windows self-validates IDENTITY inside build-v8.py (gn-target validator built
         # with V8's clang-cl + libc++ — the decided consumer contract); the cmake
@@ -446,6 +498,7 @@ jobs:
   # (arm64 stays the leaky matrix cell — portable-linux-arm64 is the tracked follow-up.)
   portable-linux-x64:
     needs: resolve-release
+    if: needs.resolve-release.outputs.proceed == 'true'
     runs-on: ubuntu-24.04
     container:
       image: ubuntu@sha256:74b12b11ffa550fba1929ad4d8d16533c34f6612728469671afba1b03b66881c # ubuntu:22.04
@@ -562,14 +615,19 @@ jobs:
         if: steps.sel.outputs.go == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SKIA_RELEASE_TAG: ${{ needs.resolve-release.outputs.skia_release_tag }}
         run: |
           set -euo pipefail
           mkdir -p skia && cd skia
           SKIP_SKIA=0
-          gh release download "${{ needs.resolve-release.outputs.skia_release_tag }}" --repo danielraffel/skia-builder \
+          gh release download "$SKIA_RELEASE_TAG" --repo danielraffel/skia-builder \
             --pattern '*linux*x64*release*.zip' || SKIP_SKIA=1
           cd "$GITHUB_WORKSPACE"
           if [ "$SKIP_SKIA" = "1" ]; then
+            if [ -n "$SKIA_RELEASE_TAG" ]; then
+              echo "::error::Cannot validate against the selected Skia Linux x64 release asset."
+              exit 1
+            fi
             echo "::warning::no skia-builder linux/x64 asset reachable; seal audit + glibc-floor gate remain the proof. Skipping forced-collision identity link." >&2
             exit 0
           fi
@@ -762,6 +820,8 @@ jobs:
           TAG: ${{ steps.pkg.outputs.tag }}
           TITLE: ${{ needs.attest.outputs.title }}
           RELEASE_TAG: ${{ inputs.release_tag }}
+          TARGET_ID: ${{ inputs.release_target_id }}
+          RELEASE_REASON: ${{ inputs.release_reason }}
           REPIN_HINT: >-
             Pulp: publish {asset} under a new release tag or asset name, then
             update its tools/deps/manifest.json pin to the new URL and sha256
@@ -771,6 +831,12 @@ jobs:
           set -euo pipefail
           tag="$TAG"
           title="$TITLE"
+          if [[ "$TARGET_ID" =~ ^v8-m[0-9]+(-r[1-9][0-9]*)?$ && -z "$RELEASE_TAG" ]]; then
+            PYTHONPATH=tools python3 -c 'import sys; from pathlib import Path; from canonical_release import publish; publish(*sys.argv[1:4], Path(sys.argv[4]))' \
+              "$GITHUB_REPOSITORY" "$TARGET_ID" "$title" release
+            exit 0
+          fi
+          printf '\n**Reason for this release:** %s\n' "$RELEASE_REASON" >> release/RELEASE_NOTES.md
           # Every archive ships with its legal manifest, toolchain receipt and
           # attestation bundle; *.json covers those records and the metadata.
           assets=(release/*.zip release/*.json)
