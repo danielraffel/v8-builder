@@ -38,6 +38,32 @@ class MilestonePinTests(unittest.TestCase):
         self.assertEqual(lock["built_dawn"], "4" * 40)
         self.assertFalse(lock["dawn_matches_chromium"])
 
+    def test_stable_resolves_chromium_by_exact_release_hash(self):
+        row = {"platform": "Windows", "channel": "Stable", "milestone": 161,
+               "version": "161.0.8219.1", "hashes": {"chromium": "a" * 40, "v8": "2" * 40}}
+        deps = "\n".join(f"'{project}_revision': '{sha * 40}',"
+                         for project, sha in (("skia", "1"), ("v8", "2"), ("dawn", "3")))
+
+        def query(url):
+            if "fetch_releases" in url:
+                return [row]
+            self.assertIn("/+/" + "a" * 40 + "/DEPS", url)
+            return {"id": "b" * 40}
+
+        with (patch.object(mp, "_milestone_info", return_value={"chromium_branch": "8219"}),
+              patch.object(mp, "_json_url", side_effect=query),
+              patch.object(mp, "read_url", return_value=base64.b64encode(deps.encode()))):
+            lock = mp.milestone_lock(161, stable=True)
+        self.assertEqual(lock["chrome_version"], row["version"])
+        self.assertEqual(lock["chromium_revision"], "a" * 40)
+        self.assertEqual(lock["chromium_deps_blob"], "b" * 40)
+        self.assertEqual(lock["v8"], "2" * 40)
+
+    def test_missing_stable_release_stays_pending(self):
+        with (patch.object(mp, "_milestone_info", return_value={"chromium_branch": "8219"}),
+              patch.object(mp, "_json_url", return_value=[])):
+            self.assertIsNone(mp.milestone_lock(161, stable=True))
+
     def test_rejects_release_whose_skia_is_not_on_milestone_branch(self):
         deps = "\n".join(
             f"'{name}_revision': '{sha * 40}',"

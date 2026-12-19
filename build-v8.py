@@ -1260,6 +1260,8 @@ class V8Build:
                 "chromium_lkgr_time",
                 "milestone",
                 "chromium_branch",
+                "chrome_version",
+                "skia_lock_digest",
                 "skia",
                 "v8",
                 "dawn",

@@ -183,7 +183,7 @@ python3 tools/write_toolchain_receipt.py <archive>.apple-toolchain.sha256-<diges
 ```
 
 A release cut before these records existed can be re-cut with them: dispatch
-`build-v8.yml` from `main` with `platforms=all`, `skip_release=false` and
+`build-v8.yml` from `main` with `platforms=all`, `skip_release=false`, a `release_reason`, and
 `release_tag=v8-<id>-attested.<n>`. The run takes the V8 revision, the pair lock and the
 Skia validation release from `v8-<id>`'s `release-metadata.json` and publishes a new
 release; `v8-<id>` is never touched. V8 builds are not byte-reproducible, so the re-cut's
@@ -191,25 +191,28 @@ archives have new digests and consumers repin to them.
 
 ## Automatic releases
 
-A scheduled workflow ([`release-watch.yml`](.github/workflows/release-watch.yml)) polls
-Chromium LKGR weekly, extracts the **Skia/V8/Dawn tuple** from Chromium's `DEPS`, compares
-that tuple to the latest published release manifest, and dispatches the full all-platform
-sweep only when one of those three SHAs changed. Scheduled tuple changes **publish
-automatically** (`skip_release=false`): build → seal → identity/coexistence validation where
-the cell has it →
-single-SHA gate → GitHub Release.
+After skia-builder publishes an enrolled `chrome/mNNN` release, the
+[`matched-milestone.yml`](.github/workflows/matched-milestone.yml) workflow waits for
+Chrome Stable on Windows for that milestone. It freezes the Chromium release commit,
+its DEPS blob and V8 revision in a private draft under `v8-mNNN`. The manifest
+also records the published Skia/Dawn revisions and whether they match Chromium's
+DEPS. The draft becomes public after all eight archives and their provenance
+records have been uploaded and verified. Skia's watcher then adds the exact V8
+link to the Skia release notes.
 
-Milestone-matched releases are a second, independent lane. After skia-builder publishes
-`chrome/mNNN`, it sends a `skia_milestone_published` repository dispatch to
-[`matched-milestone.yml`](.github/workflows/matched-milestone.yml). That workflow resolves
-Chromium's milestone branch, selects its exact V8 SHA, and consumes the immutable
-`skia-release-lock.json` published by skia-builder. The manifest records both Chromium's
-Skia/Dawn pins and the Skia/Dawn revisions actually built, with explicit equality flags.
-An immediate cross-repo dispatch is the fast path; a daily reconciler repairs transient
-misses. It skips only a complete exact release or an identical queued/active build, so a
-partial or failed sweep remains retryable. Release completeness includes all eight
-per-platform manifests and their non-empty `consumer_defines` contract. This lane supplies Pulp's default matched
-toolchain; the weekly LKGR lane remains available to consumers that want a newer V8.
+Repository dispatch starts the check immediately. A daily reconciliation covers
+missed dispatches and milestones still waiting for Stable. It leaves an existing
+pair pinned when Chrome ships a patch. The separate
+[`release-watch.yml`](.github/workflows/release-watch.yml) workflow is an on-demand
+LKGR build held for review.
+
+Rerun failed jobs on the original build to reuse successful platform artifacts and
+resume an interrupted upload. If a builder fix requires a replacement run, dispatch
+the matched workflow with the exact `skia_release_tag` and a `retry_reason`. This
+reuses the frozen V8 pin and requires a failed prior run. If that source revision
+itself failed, explicitly select `refresh_failed_pin` to record the reason and
+use a newer Stable V8 on the same unpublished draft. Once uploads start, use
+the original run's release-set artifact to finish publication.
 
 ### Published assets are immutable
 
@@ -230,14 +233,6 @@ Each matched V8 release links to its exact [Skia/Dawn release](https://github.co
 and the Skia release links back to the matching V8 milestone. Treat them as one tested
 tuple, but download only the Skia/Dawn assets, V8 assets, or both that your project needs.
 
-Chromium LKGR itself can advance many times per day for unrelated dependencies, so the
-watcher does **not** publish on every LKGR commit. It keys only on the tuple members this
-repo cares about:
-
-- `skia` — the Skia revision Chromium paired with this V8.
-- `v8` — the exact V8 git SHA this repo builds.
-- `dawn` — the Dawn revision Chromium paired with the Skia/V8 set.
-
 If the dispatched all-platform build fails on `main`, a watchdog workflow opens an
 `auto-update-failed` issue, commits a diagnostic report under `.github/codex-failures/`,
 opens a PR from a `codex/v8-auto-fix-*` branch, and comments a constrained `@codex`
@@ -250,7 +245,7 @@ build an exact V8 tag, or `v8_revision` to build an arbitrary V8 SHA. Leave
 `lkgr_lock_b64` empty for a manual/non-pair manifest, or provide an LKGR lock to embed a
 specific tuple. `force_version` on `release-watch.yml` is a legacy escape hatch for
 dispatching a specific tag outside LKGR mode. The `V8_WATCH_SKIA_TAG` repo variable can
-override the skia-builder release used by the weekly lane's macOS/Linux coexistence
+override the skia-builder release used by the exploratory lane's macOS/Linux coexistence
 validator; when unset, the watcher selects the latest stable skia-builder release.
 
 ## Runners — works on a fork with zero setup
